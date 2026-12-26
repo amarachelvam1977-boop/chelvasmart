@@ -1,0 +1,34 @@
+app = "chelvasmart"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  CHELVASMART_PROVIDER = "auto"
+  CHELVASMART_CURRENCY = "LKR"
+  CHELVASMART_DEFAULT_LANG = "en"
+  GEMINI_MODEL = "gemini-2.5-flash"
+  OPENAI_BASE_URL = "https://api.openai.com/v1"
+  OPENAI_MODEL = "gpt-4o-mini"
+  CORS_ORIGINS = "*"
+  CHELVASMART_TEMPERATURE = "0.7"
+
+[[mounts]]
+  source = "chelvasmart_data"
+  destination = "/app/data"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/api/health"

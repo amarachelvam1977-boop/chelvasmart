@@ -7,6 +7,7 @@
   const STORAGE_KEY = "chelvasmart_state_v1";
 
   const DEFAULT_SETTINGS = {
+    serverUrl: "",
     provider: "smart",
     currency: "LKR",
     geminiKey: "",
@@ -22,12 +23,104 @@
     theme: "light",
     mode: "funding",
     trilingualPack: false,
+    useWebSearch: false,
+    serverBase: "",
+    serverConnected: false,
+    serverInfo: null,
     activeConvId: null,
     conversations: [],
     docs: [],
     settings: { ...DEFAULT_SETTINGS },
     isSending: false,
   };
+
+  function apiBase() {
+    if (state.settings.serverUrl && state.settings.serverUrl.trim()) {
+      return state.settings.serverUrl.trim().replace(/\/+$/, "");
+    }
+    return state.serverBase || "";
+  }
+
+  async function probeServer(explicitUrl) {
+    const isGitHubPages = /github\.io$/i.test(window.location.hostname || "");
+    const candidate = (explicitUrl !== undefined ? explicitUrl : state.settings.serverUrl || "").trim().replace(/\/+$/, "");
+    const target = candidate || (!isGitHubPages && window.location.protocol.startsWith("http") ? window.location.origin : "");
+    if (!target) {
+      state.serverConnected = false;
+      state.serverBase = "";
+      state.serverInfo = null;
+      syncServerUi();
+      return false;
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(`${target}/api/health`, { signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error("not ok");
+      const data = await res.json();
+      if (data && data.status === "ok" && data.server === "chelvasmart") {
+        state.serverConnected = true;
+        state.serverBase = target;
+        state.serverInfo = data;
+        syncServerUi();
+        await syncFromServer();
+        return true;
+      }
+    } catch (_) {
+      // Quiet fallback to Browser Mode when no server is running
+    }
+    state.serverConnected = false;
+    state.serverBase = "";
+    state.serverInfo = null;
+    syncServerUi();
+    return false;
+  }
+
+  function syncServerUi() {
+    const webBtn = $("web-search-toggle");
+    if (webBtn) {
+      webBtn.hidden = !state.serverConnected;
+    }
+    renderProviderPill();
+  }
+
+  async function syncFromServer() {
+    if (!state.serverConnected) return;
+    try {
+      const [docsRes, convsRes] = await Promise.all([
+        fetch(`${apiBase()}/api/documents`),
+        fetch(`${apiBase()}/api/conversations`),
+      ]);
+      if (docsRes.ok) {
+        const docsJson = await docsRes.json();
+        state.docs = (docsJson.documents || []).map((d) => ({
+          id: d.id,
+          name: d.filename,
+          content: d.summary_preview || "",
+          charCount: d.char_count || 0,
+          serverDoc: true,
+        }));
+        renderDocs();
+      }
+      if (convsRes.ok) {
+        const convsJson = await convsRes.json();
+        state.conversations = (convsJson.conversations || []).map((c) => ({
+          id: c.id,
+          title: c.title,
+          mode: c.mode,
+          lang: c.lang,
+          updatedAt: c.updated_at,
+          messages: [],
+          serverConv: true,
+          loaded: false,
+        }));
+        renderConversations();
+      }
+    } catch (_) {
+      // Keep current view if sync momentarily fails
+    }
+  }
 
   // ---------- Persistence ----------
   function loadState() {
@@ -318,6 +411,13 @@
     const dot = $("provider-status-dot");
     const label = $("provider-pill-text");
     const s = state.settings;
+    if (state.serverConnected) {
+      dot.classList.add("live");
+      const info = state.serverInfo || {};
+      const modelLabel = info.active_provider === "smart" ? "Server Ready" : (info.active_model || "Server Live");
+      label.textContent = modelLabel;
+      return;
+    }
     if (s.provider === "gemini" && s.geminiKey) {
       dot.classList.add("live");
       label.textContent = s.geminiModel || "Gemini";
@@ -342,6 +442,8 @@
       mode: state.mode,
       updatedAt: Date.now(),
       messages: [],
+      serverConv: false,
+      loaded: true,
     };
     state.conversations.unshift(conv);
     state.activeConvId = conv.id;
@@ -372,9 +474,12 @@
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
         </button>
       `;
-      item.addEventListener("click", (e) => {
+      item.addEventListener("click", async (e) => {
         if (e.target.closest(".conv-del-btn")) {
           e.stopPropagation();
+          if (state.serverConnected && conv.serverConv) {
+            fetch(`${apiBase()}/api/conversations/${encodeURIComponent(conv.id)}`, { method: "DELETE" }).catch(() => {});
+          }
           state.conversations = state.conversations.filter((c) => c.id !== conv.id);
           if (state.activeConvId === conv.id) {
             state.activeConvId = null;
@@ -386,6 +491,22 @@
         }
         state.activeConvId = conv.id;
         closeMobileSidebar();
+        if (state.serverConnected && conv.serverConv && !conv.loaded) {
+          try {
+            const res = await fetch(`${apiBase()}/api/conversations/${encodeURIComponent(conv.id)}`);
+            if (res.ok) {
+              const full = await res.json();
+              conv.messages = (full.messages || []).map((m) => ({
+                role: m.role,
+                content: m.content,
+                lang: m.lang,
+                provider: m.provider,
+                ts: m.created_at,
+              }));
+              conv.loaded = true;
+            }
+          } catch (_) {}
+        }
         renderConversations();
         renderMessages();
       });
@@ -516,25 +637,61 @@
     showTypingIndicator();
 
     try {
-      const history = conv.messages.slice(0, -1);
-      const reply = await window.CHELVA_ENGINE.generateReply({
-        message: text,
-        history,
-        modeId: state.mode,
-        uiLang: state.lang,
-        trilingualPack: state.trilingualPack,
-        settings: state.settings,
-        docs: state.docs,
-      });
+      if (state.serverConnected) {
+        const res = await fetch(`${apiBase()}/api/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            conversation_id: conv.serverConv ? conv.id : null,
+            message: text,
+            mode: state.mode,
+            lang: state.lang,
+            use_web_search: state.useWebSearch,
+            trilingual_pack: state.trilingualPack,
+            doc_ids: state.docs.filter((d) => d.serverDoc).map((d) => d.id),
+          }),
+        });
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`Server error (${res.status}): ${errText.slice(0, 180)}`);
+        }
+        const data = await res.json();
+        if (!conv.serverConv && data.conversation_id) {
+          conv.id = data.conversation_id;
+          conv.serverConv = true;
+          conv.loaded = true;
+          state.activeConvId = conv.id;
+        }
+        if (data.conversation_title) conv.title = data.conversation_title;
+        conv.messages.push({
+          role: "assistant",
+          content: data.assistant_message?.content || "",
+          lang: data.detected_lang || state.lang,
+          provider: data.provider || "ChelvaSmart Server",
+          ts: Date.now(),
+        });
+        conv.updatedAt = Date.now();
+      } else {
+        const history = conv.messages.slice(0, -1);
+        const reply = await window.CHELVA_ENGINE.generateReply({
+          message: text,
+          history,
+          modeId: state.mode,
+          uiLang: state.lang,
+          trilingualPack: state.trilingualPack,
+          settings: state.settings,
+          docs: state.docs,
+        });
 
-      conv.messages.push({
-        role: "assistant",
-        content: reply.text,
-        lang: reply.detectedLang || state.lang,
-        provider: reply.provider,
-        ts: Date.now(),
-      });
-      conv.updatedAt = Date.now();
+        conv.messages.push({
+          role: "assistant",
+          content: reply.text,
+          lang: reply.detectedLang || state.lang,
+          provider: reply.provider,
+          ts: Date.now(),
+        });
+        conv.updatedAt = Date.now();
+      }
     } catch (err) {
       conv.messages.push({
         role: "assistant",
@@ -640,17 +797,22 @@
     const bar = $("attached-docs-bar");
     const list = $("modal-doc-list");
 
+    const removeDoc = (doc) => {
+      if (state.serverConnected && doc.serverDoc) {
+        fetch(`${apiBase()}/api/documents/${encodeURIComponent(doc.id)}`, { method: "DELETE" }).catch(() => {});
+      }
+      state.docs = state.docs.filter((d) => d.id !== doc.id);
+      saveState();
+      renderDocs();
+    };
+
     bar.innerHTML = "";
     bar.hidden = state.docs.length === 0;
     state.docs.forEach((doc) => {
       const chip = document.createElement("span");
       chip.className = "attached-doc-chip";
       chip.innerHTML = `${escapeHtml(doc.name)} <button type="button" aria-label="Remove">×</button>`;
-      chip.querySelector("button").addEventListener("click", () => {
-        state.docs = state.docs.filter((d) => d.id !== doc.id);
-        saveState();
-        renderDocs();
-      });
+      chip.querySelector("button").addEventListener("click", () => removeDoc(doc));
       bar.appendChild(chip);
     });
 
@@ -661,34 +823,62 @@
     }
     state.docs.forEach((doc) => {
       const row = document.createElement("div");
+      const count = doc.charCount || (doc.content || "").length;
       row.className = "doc-row";
       row.innerHTML = `
         <div class="doc-info">
           <div class="doc-name">${escapeHtml(doc.name)}</div>
-          <div class="doc-meta">${doc.content.length.toLocaleString()} characters</div>
+          <div class="doc-meta">${count.toLocaleString()} characters${doc.serverDoc ? " · Server RAG" : ""}</div>
         </div>
         <button type="button" class="btn-ghost" data-remove="${doc.id}">Remove</button>
       `;
-      row.querySelector("[data-remove]").addEventListener("click", () => {
-        state.docs = state.docs.filter((d) => d.id !== doc.id);
-        saveState();
-        renderDocs();
-      });
+      row.querySelector("[data-remove]").addEventListener("click", () => removeDoc(doc));
       list.appendChild(row);
     });
   }
 
   function handleFiles(fileList) {
-    Array.from(fileList || []).forEach((file) => {
+    Array.from(fileList || []).forEach(async (file) => {
+      if (state.serverConnected) {
+        const fd = new FormData();
+        fd.append("file", file);
+        try {
+          const res = await fetch(`${apiBase()}/api/documents`, { method: "POST", body: fd });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            showToast(err.detail || `Could not upload ${file.name}`);
+            return;
+          }
+          const doc = await res.json();
+          state.docs.push({
+            id: doc.id,
+            name: doc.filename,
+            content: doc.summary_preview || "",
+            charCount: doc.char_count || 0,
+            serverDoc: true,
+          });
+          saveState();
+          renderDocs();
+          showToast(`Indexed ${doc.filename} (${doc.chunk_count} chunks)`);
+        } catch (_) {
+          showToast(`Upload failed for ${file.name}`);
+        }
+        return;
+      }
+
+      if (/\.(pdf|docx)$/i.test(file.name)) {
+        showToast("PDF/DOCX indexing requires ChelvaSmart Server — connect one in Settings or upload TXT/MD/CSV.");
+        return;
+      }
       if (file.size > 300_000) {
-        showToast(`${file.name} is too large (max 300 KB for browser storage).`);
+        showToast(`${file.name} is too large (max 300 KB in Browser Mode).`);
         return;
       }
       const reader = new FileReader();
       reader.onload = () => {
         const content = String(reader.result || "").trim();
         if (!content) return;
-        state.docs.push({ id: uid(), name: file.name, content });
+        state.docs.push({ id: uid(), name: file.name, content, charCount: content.length, serverDoc: false });
         saveState();
         renderDocs();
         showToast(`Attached ${file.name}`);
@@ -773,6 +963,7 @@
   // ---------- Settings Modal ----------
   function populateSettingsForm() {
     const s = state.settings;
+    $("setting-server-url").value = s.serverUrl || "";
     $("setting-provider").value = s.provider;
     $("setting-currency").value = s.currency;
     $("setting-gemini-key").value = s.geminiKey;
@@ -793,6 +984,7 @@
 
   function readSettingsForm() {
     return {
+      serverUrl: $("setting-server-url").value.trim().replace(/\/+$/, ""),
       provider: $("setting-provider").value,
       currency: $("setting-currency").value,
       geminiKey: $("setting-gemini-key").value.trim(),
@@ -919,6 +1111,12 @@
       sendMessage();
     });
 
+    $("web-search-toggle")?.addEventListener("click", (e) => {
+      state.useWebSearch = !state.useWebSearch;
+      e.currentTarget.setAttribute("aria-pressed", String(state.useWebSearch));
+      showToast(state.useWebSearch ? "Live web search enabled" : "Live web search off");
+    });
+
     $("trilingual-toggle").addEventListener("click", (e) => {
       state.trilingualPack = !state.trilingualPack;
       e.currentTarget.setAttribute("aria-pressed", String(state.trilingualPack));
@@ -964,21 +1162,60 @@
 
     // Settings
     $("setting-provider").addEventListener("change", toggleProviderSections);
-    $("settings-form").addEventListener("submit", (e) => {
+    $("settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      state.settings = readSettingsForm();
+      const next = readSettingsForm();
+      state.settings = next;
       saveState();
+      const connected = await probeServer(next.serverUrl);
+      if (connected) {
+        try {
+          const payload = {
+            provider: next.provider,
+            currency: next.currency,
+            default_lang: state.lang,
+            gemini_model: next.geminiModel,
+            openai_model: next.openaiModel,
+            openai_base_url: next.openaiBase,
+            business_profile: next.businessProfile,
+          };
+          if (next.geminiKey) payload.gemini_api_key = next.geminiKey;
+          if (next.openaiKey) payload.openai_api_key = next.openaiKey;
+          await fetch(`${apiBase()}/api/settings`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          await probeServer(next.serverUrl);
+        } catch (_) {}
+      }
       renderProviderPill();
       closeModal("settings-modal");
-      showToast("Settings saved locally in your browser.");
+      showToast(connected ? "Connected to ChelvaSmart Server & settings saved." : "Settings saved locally in your browser.");
     });
     $("test-connection-btn").addEventListener("click", async () => {
       const box = $("connection-test-result");
       box.hidden = false;
       box.className = "connection-result";
       box.textContent = "Testing connection...";
+      const formSettings = readSettingsForm();
+      if (formSettings.serverUrl || state.serverConnected) {
+        try {
+          const url = (formSettings.serverUrl || apiBase()).replace(/\/+$/, "");
+          const resp = await fetch(`${url}/api/health`);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const data = await resp.json();
+          box.className = "connection-result ok";
+          box.textContent = `Server connected (${data.active_model || data.active_provider}).`;
+          return;
+        } catch (err) {
+          box.className = "connection-result err";
+          box.textContent = `Server unreachable: ${err.message}`;
+          return;
+        }
+      }
       try {
-        const res = await window.CHELVA_ENGINE.testConnection(readSettingsForm());
+        const res = await window.CHELVA_ENGINE.testConnection(formSettings);
         box.className = "connection-result ok";
         box.textContent = res.message;
       } catch (err) {
@@ -996,4 +1233,5 @@
   renderMessages();
   updateCalculator();
   bindEvents();
+  probeServer();
 })();

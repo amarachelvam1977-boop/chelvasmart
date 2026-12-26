@@ -1,0 +1,22 @@
+services:
+  chelvasmart:
+    build: .
+    container_name: chelvasmart
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - CHELVASMART_PROVIDER=${CHELVASMART_PROVIDER:-auto}
+      - CHELVASMART_CURRENCY=${CHELVASMART_CURRENCY:-LKR}
+      - CHELVASMART_DEFAULT_LANG=${CHELVASMART_DEFAULT_LANG:-en}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - CORS_ORIGINS=${CORS_ORIGINS:-*}
+    volumes:
+      - chelvasmart_data:/app/data
+
+volumes:
+  chelvasmart_data:
